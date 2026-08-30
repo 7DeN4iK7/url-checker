@@ -1,0 +1,1004 @@
+PROJECT STRUCTURE
+=================
+
+.env.example
+.gitignore
+cmd\main.go
+go.mod
+go.sum
+internal\checker\service.go
+internal\checker\workerpool.go
+internal\checker\writer.go
+internal\config\config.go
+internal\database\postgres.go
+internal\modules\healthcheck\domain.go
+internal\modules\healthcheck\postgres_repository.go
+internal\modules\healthcheck\service.go
+internal\modules\urls\domain.go
+internal\modules\urls\dto.go
+internal\modules\urls\handler.go
+internal\modules\urls\postgres_repository.go
+internal\modules\urls\service.go
+migrations\create_db_001.sql
+
+
+FILE CONTENTS
+=============
+
+================================================================================
+FILE: .env.example
+================================================================================
+
+SERVER_HOST=0.0.0.0
+SERVER_PORT=8080
+SERVER_READ_TIMEOUT=30s
+SERVER_READ_HEADER_TIMEOUT=30s
+SERVER_WRITE_TIMEOUT=30s
+SERVER_IDLE_TIMEOUT=60s
+
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=
+POSTGRES_DB=app
+POSTGRES_SSLMODE=disable
+
+================================================================================
+FILE: .gitignore
+================================================================================
+
+.env
+
+================================================================================
+FILE: cmd\main.go
+================================================================================
+
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/7DeN4iK7/url-checker/internal/checker"
+	"github.com/7DeN4iK7/url-checker/internal/config"
+	"github.com/7DeN4iK7/url-checker/internal/database"
+	"github.com/7DeN4iK7/url-checker/internal/modules/healthcheck"
+	"github.com/7DeN4iK7/url-checker/internal/modules/urls"
+)
+
+func main() {
+	cfg, err := config.New()
+	if err != nil {
+		slog.Error("Error loading config", slog.Any("err", err))
+		os.Exit(1)
+	}
+
+	pool, err := database.NewPostgresPool(cfg.PostgresCfg)
+	if err != nil {
+		slog.Error("Error creating repository")
+		os.Exit(1)
+	}
+
+	defer pool.Close()
+
+	ctx, cancel := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer cancel()
+
+	urlService := urls.NewService(urls.NewPostgresRepository(pool))
+	checkService := healthcheck.NewService(healthcheck.NewPostgresRepository(pool))
+
+	healthChecker := checker.NewChecker(checkService, urlService)
+	healthChecker.Start(ctx)
+
+	handler := urls.NewHandler(urlService, checkService)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /urls", handler.CreateUrl())
+	mux.HandleFunc("GET /urls", handler.GetAllUrls())
+	mux.HandleFunc("DELETE /urls/{id}", handler.DeleteUrl())
+	mux.HandleFunc("GET /urls/{id}/checks", handler.GetUrlChecks())
+
+	server := http.Server{
+		Addr:              cfg.ServerCfg.Addr,
+		Handler:           mux,
+		ReadTimeout:       cfg.ServerCfg.ReadTimeout,
+		ReadHeaderTimeout: cfg.ServerCfg.ReadHeaderTimeout,
+		WriteTimeout:      cfg.ServerCfg.WriteTimeout,
+		IdleTimeout:       cfg.ServerCfg.IdleTimeout,
+	}
+
+	serverErr := make(chan error)
+
+	go func() {
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("Server error", slog.Any("err", err))
+		}
+	case <-ctx.Done():
+		slog.Info("Server shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	healthChecker.Shutdown(shutdownCtx)
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		slog.Error("server shutdown failed", slog.Any("err", err))
+	}
+
+	slog.Info("Server stopped")
+}
+
+
+================================================================================
+FILE: go.mod
+================================================================================
+
+module github.com/7DeN4iK7/url-checker
+
+go 1.26.5
+
+require (
+	github.com/jackc/pgx/v5 v5.10.0
+	github.com/joho/godotenv v1.5.1
+)
+
+require (
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/sync v0.17.0 // indirect
+	golang.org/x/text v0.29.0 // indirect
+)
+
+
+================================================================================
+FILE: go.sum
+================================================================================
+
+github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
+github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
+github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=
+github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=
+github.com/jackc/pgx/v5 v5.10.0 h1:VhSvgU2jSli8o3AqIEOTJr7rZwAEUVo4E4XhR94Zfr0=
+github.com/jackc/pgx/v5 v5.10.0/go.mod h1:mal1tBGAFfLHvZzaYh77YS/eC6IX9OWbRV1QIIM0Jn4=
+github.com/jackc/puddle/v2 v2.2.2 h1:PR8nw+E/1w0GLuRFSmiioY6UooMp6KJv0/61nB7icHo=
+github.com/jackc/puddle/v2 v2.2.2/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
+github.com/joho/godotenv v1.5.1 h1:7eLL/+HRGLY0ldzfGMeQkb7vMd0as4CfYvUVzLqw0N0=
+github.com/joho/godotenv v1.5.1/go.mod h1:f4LDr5Voq0i2e/R5DDNOoa2zzDfwtkZa6DnEwAbqwq4=
+github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
+github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
+github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
+github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+golang.org/x/sync v0.17.0 h1:l60nONMj9l5drqw6jlhIELNv9I0A4OFgRsG9k2oT9Ug=
+golang.org/x/sync v0.17.0/go.mod h1:9KTHXmSnoGruLpwFjVSX0lNNA75CykiMECbovNTZqGI=
+golang.org/x/text v0.29.0 h1:1neNs90w9YzJ9BocxfsQNHKuAT4pkghyXc4nhZ6sJvk=
+golang.org/x/text v0.29.0/go.mod h1:7MhJOA9CD2qZyOKYazxdYMF85OwPdEr9jTtBpO7ydH4=
+gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+
+
+================================================================================
+FILE: internal\checker\service.go
+================================================================================
+
+package checker
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/7DeN4iK7/url-checker/internal/modules/healthcheck"
+	"github.com/7DeN4iK7/url-checker/internal/modules/urls"
+)
+
+type CheckService interface {
+	SaveHealthCheck(ctx context.Context, res healthcheck.HealthCheckResult, urlID int64) error
+}
+
+type UrlService interface {
+	GetAllUrls(context.Context) ([]urls.URL, error)
+}
+
+type Checker struct {
+	wg           *sync.WaitGroup
+	client       *http.Client
+	urlService   UrlService
+	checkService CheckService
+}
+
+func NewChecker(c CheckService, u UrlService) *Checker {
+	return &Checker{
+		wg:           &sync.WaitGroup{},
+		client:       &http.Client{Timeout: 10 * time.Second},
+		checkService: c,
+		urlService:   u}
+}
+
+type CheckResult struct {
+	UrlID  int64
+	Result healthcheck.HealthCheckResult
+}
+
+func (c *Checker) Shutdown(ctx context.Context) {
+	done := make(chan struct{})
+
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+
+	}
+}
+
+func (c *Checker) Start(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+
+	go func() {
+		defer ticker.Stop()
+	l:
+		for {
+			select {
+			case <-ticker.C:
+				urls, err := c.urlService.GetAllUrls(ctx)
+				if err != nil {
+					continue
+				}
+				slog.Info("Checking urls", slog.Any("count", len(urls)))
+				c.wg.Add(1)
+				go func() {
+					defer c.wg.Done()
+					in := Writer(ctx, urls)
+					res := WorkerPool(ctx, in, c.checkURL, 5)
+					for result := range res {
+						if err := c.checkService.SaveHealthCheck(ctx, result.Result, result.UrlID); err != nil {
+							slog.Error(
+								"Error saving health check",
+								slog.Any("err", err),
+							)
+						}
+					}
+				}()
+			case <-ctx.Done():
+				break l
+			}
+		}
+	}()
+}
+
+func (c *Checker) checkURL(
+	ctx context.Context,
+	url urls.URL,
+) CheckResult {
+	return CheckResult{
+		UrlID:  url.ID,
+		Result: c.checkUrl(ctx, url.Address),
+	}
+}
+
+func (c *Checker) checkUrl(ctx context.Context, url string) healthcheck.HealthCheckResult {
+	start := time.Now()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return healthcheck.HealthCheckResult{
+			IsAvailable: false,
+			CheckedAt:   time.Now()}
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return healthcheck.HealthCheckResult{
+			IsAvailable: false,
+			CheckedAt:   time.Now()}
+	}
+	defer resp.Body.Close()
+
+	duration := time.Since(start)
+
+	IsAvailable := resp.StatusCode >= 200 && resp.StatusCode <= 399
+
+	return healthcheck.HealthCheckResult{
+		StatusCode:     resp.StatusCode,
+		ResponseTimeMs: duration.Milliseconds(),
+		IsAvailable:    IsAvailable,
+		CheckedAt:      time.Now(),
+	}
+}
+
+
+================================================================================
+FILE: internal\checker\workerpool.go
+================================================================================
+
+package checker
+
+import (
+	"context"
+	"sync"
+)
+
+func WorkerPool[T any, R any](
+	ctx context.Context,
+	in <-chan T,
+	f func(context.Context, T) R,
+	workersCount int,
+) <-chan R {
+	out := make(chan R)
+
+	wg := &sync.WaitGroup{}
+	wg.Add(workersCount)
+
+	for range workersCount {
+		go func() {
+			defer wg.Done()
+			worker(ctx, in, out, f)
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+
+	return out
+}
+
+func worker[T any, R any](
+	ctx context.Context,
+	in <-chan T,
+	out chan<- R,
+	f func(context.Context, T) R,
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case v, ok := <-in:
+			if !ok {
+				return
+			}
+
+			result := f(ctx, v)
+
+			select {
+			case out <- result:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+
+================================================================================
+FILE: internal\checker\writer.go
+================================================================================
+
+package checker
+
+import "context"
+
+func Writer[T any](ctx context.Context, data []T) <-chan T {
+	out := make(chan T)
+
+	go func() {
+		defer close(out)
+		for _, v := range data {
+			select {
+			case out <- v:
+			case <-ctx.Done():
+				return
+
+			}
+		}
+	}()
+
+	return out
+}
+
+
+================================================================================
+FILE: internal\config\config.go
+================================================================================
+
+package config
+
+import (
+	"os"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+type Config struct {
+	PostgresCfg PostgresConfig
+	ServerCfg   ServerConfig
+}
+
+type PostgresConfig struct {
+	Host     string
+	Port     string
+	User     string
+	Password string
+	Database string
+	SSLMode  string
+}
+
+type ServerConfig struct {
+	Addr              string
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	ReadHeaderTimeout time.Duration
+	IdleTimeout       time.Duration
+}
+
+func New() (Config, error) {
+	config := Config{}
+
+	if err := godotenv.Load(); err != nil {
+		return config, err
+	}
+
+	config.ServerCfg.Addr = os.Getenv("SERVER_HOST") + ":" + os.Getenv("SERVER_PORT")
+	if err := timeEnv(&config.ServerCfg.ReadTimeout, "SERVER_READ_TIMEOUT"); err != nil {
+		return config, err
+	}
+
+	if err := timeEnv(&config.ServerCfg.ReadHeaderTimeout, "SERVER_READ_HEADER_TIMEOUT"); err != nil {
+		return config, err
+	}
+
+	if err := timeEnv(&config.ServerCfg.WriteTimeout, "SERVER_WRITE_TIMEOUT"); err != nil {
+		return config, err
+	}
+
+	if err := timeEnv(&config.ServerCfg.IdleTimeout, "SERVER_IDLE_TIMEOUT"); err != nil {
+		return config, err
+	}
+
+	config.PostgresCfg.Host = os.Getenv("POSTGRES_HOST")
+	config.PostgresCfg.Port = os.Getenv("POSTGRES_PORT")
+	config.PostgresCfg.User = os.Getenv("POSTGRES_USER")
+	config.PostgresCfg.Password = os.Getenv("POSTGRES_PASSWORD")
+	config.PostgresCfg.Database = os.Getenv("POSTGRES_DB")
+	config.PostgresCfg.SSLMode = os.Getenv("POSTGRES_SSLMODE")
+
+	return config, nil
+}
+
+func timeEnv(dst *time.Duration, envKey string) error {
+	dur, err := time.ParseDuration(os.Getenv(envKey))
+	if err != nil {
+		return err
+	}
+
+	*dst = dur
+	return nil
+}
+
+
+================================================================================
+FILE: internal\database\postgres.go
+================================================================================
+
+package database
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/7DeN4iK7/url-checker/internal/config"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func NewPostgresPool(cfg config.PostgresConfig) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(context.Background(), fmt.Sprintf("postgresql://%s:%s@%s:%s/%s?sslmode=%s",
+		cfg.User,
+		cfg.Password,
+		cfg.Host,
+		cfg.Port,
+		cfg.Database,
+		cfg.SSLMode))
+	if err != nil {
+		return nil, err
+	}
+
+	return pool, nil
+}
+
+
+================================================================================
+FILE: internal\modules\healthcheck\domain.go
+================================================================================
+
+package healthcheck
+
+import "time"
+
+type HealthCheck struct {
+	ID    int64 `db:"id"`
+	UrlID int64 `db:"url_id"`
+
+	StatusCode     int       `db:"status_code"`
+	ResponseTimeMs int64     `db:"response_time_ms"`
+	IsAvailable    bool      `db:"is_available"`
+	CheckedAt      time.Time `db:"checked_at"`
+}
+
+type HealthCheckResult struct {
+	StatusCode     int
+	ResponseTimeMs int64
+	IsAvailable    bool
+	CheckedAt      time.Time
+}
+
+
+================================================================================
+FILE: internal\modules\healthcheck\postgres_repository.go
+================================================================================
+
+package healthcheck
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type PostgresRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
+	return &PostgresRepository{pool: pool}
+}
+
+func (r *PostgresRepository) GetChecks(ctx context.Context, id int64) ([]HealthCheck, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, url_id, status_code, response_time_ms, is_available, checked_at
+		FROM health_checks
+		WHERE url_id = $1
+		ORDER BY checked_at DESC
+	`, id)
+
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := pgx.CollectRows(rows, pgx.RowToStructByName[HealthCheck])
+	if err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+func (r *PostgresRepository) SaveHealthCheck(ctx context.Context, res HealthCheckResult, urlID int64) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO health_checks (
+			url_id,
+			status_code,
+			response_time_ms,
+			is_available,
+			checked_at
+		) VALUES ($1, $2, $3, $4, $5)
+	`,
+		urlID,
+		res.StatusCode,
+		res.ResponseTimeMs,
+		res.IsAvailable,
+		res.CheckedAt,
+	)
+	return err
+}
+
+
+================================================================================
+FILE: internal\modules\healthcheck\service.go
+================================================================================
+
+package healthcheck
+
+import (
+	"context"
+)
+
+type HealthRepository interface {
+	SaveHealthCheck(context.Context, HealthCheckResult, int64) error
+	GetChecks(context.Context, int64) ([]HealthCheck, error)
+}
+
+type CheckService struct {
+	healthRep HealthRepository
+}
+
+func NewService(hr HealthRepository) *CheckService {
+	return &CheckService{
+		healthRep: hr,
+	}
+}
+
+func (c *CheckService) GetChecks(ctx context.Context, id int64) ([]HealthCheck, error) {
+	return c.healthRep.GetChecks(ctx, id)
+}
+
+func (c *CheckService) SaveHealthCheck(ctx context.Context, res HealthCheckResult, urlID int64) error {
+	return c.healthRep.SaveHealthCheck(ctx, res, urlID)
+}
+
+
+================================================================================
+FILE: internal\modules\urls\domain.go
+================================================================================
+
+package urls
+
+import "time"
+
+type URL struct {
+	ID        int64     `db:"id"`
+	Address   string    `db:"url"`
+	CreatedAt time.Time `db:"created_at"`
+}
+
+
+================================================================================
+FILE: internal\modules\urls\dto.go
+================================================================================
+
+package urls
+
+import "time"
+
+type CreateURLRequest struct {
+	URL string `json:"url"`
+}
+
+type URLResponse struct {
+	ID        int64     `json:"id"`
+	URL       string    `json:"url"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type HealthCheckResponse struct {
+	StatusCode     int       `json:"status_code"`
+	ResponseTimeMs int64     `json:"response_time_ms"`
+	IsAvailable    bool      `json:"is_available"`
+	CheckedAt      time.Time `json:"checked_at"`
+}
+
+
+================================================================================
+FILE: internal\modules\urls\handler.go
+================================================================================
+
+package urls
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+
+	"github.com/7DeN4iK7/url-checker/internal/modules/healthcheck"
+)
+
+type URLService interface {
+	CreateUrl(context.Context, string) (URL, error)
+	GetAllUrls(context.Context) ([]URL, error)
+	DeleteUrl(context.Context, int64) error
+}
+
+type CheckService interface {
+	GetChecks(context.Context, int64) ([]healthcheck.HealthCheck, error)
+}
+
+type Handler struct {
+	checkService CheckService
+	urlService   URLService
+}
+
+func NewHandler(s URLService, c CheckService) *Handler {
+	return &Handler{
+		urlService:   s,
+		checkService: c,
+	}
+}
+
+func writeResponse(w http.ResponseWriter, data any) {
+	w.Header().Set("Content-Type", "application/json")
+
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		slog.Error("failed to encode response", slog.Any("err", err))
+	}
+}
+
+func (h *Handler) CreateUrl() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req CreateURLRequest
+
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "wrong body", http.StatusBadRequest)
+			return
+		}
+
+		url, err := h.urlService.CreateUrl(r.Context(), req.URL)
+		if err != nil {
+			//TODO errors
+			slog.Error("Error creating url", slog.Any("err", err))
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeResponse(w, URLResponse{
+			ID:        url.ID,
+			URL:       url.Address,
+			CreatedAt: url.CreatedAt,
+		})
+	}
+}
+
+func (h *Handler) GetAllUrls() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		urls, err := h.urlService.GetAllUrls(r.Context())
+		if err != nil {
+			//TODO errors
+			slog.Error("Error getting urls", slog.Any("err", err))
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+
+		responce := make([]URLResponse, len(urls))
+		for i := range responce {
+			responce[i] = URLResponse{
+				ID:        urls[i].ID,
+				URL:       urls[i].Address,
+				CreatedAt: urls[i].CreatedAt,
+			}
+		}
+
+		writeResponse(w, responce)
+	}
+}
+
+func (h *Handler) DeleteUrl() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		idStr := r.PathValue("id")
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			http.Error(w, "bad request: id", http.StatusBadRequest)
+			return
+		}
+
+		if err := h.urlService.DeleteUrl(r.Context(), id); err != nil {
+			//TODO errors
+			if errors.Is(err, ErrNoRows) {
+				http.Error(w, "Not found", http.StatusNotFound)
+				return
+			}
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (h *Handler) GetUrlChecks() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		idStr := r.PathValue("id")
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			http.Error(w, "bad request: id", http.StatusBadRequest)
+			return
+		}
+
+		checks, err := h.checkService.GetChecks(r.Context(), id)
+		if err != nil {
+			//TODO errors
+			slog.Error("Error getting checks", slog.Any("err", err))
+			http.Error(w, "server internal error", http.StatusInternalServerError)
+			return
+		}
+
+		response := make([]HealthCheckResponse, len(checks))
+		for i := range len(response) {
+			response[i] = HealthCheckResponse{
+				StatusCode:     checks[i].StatusCode,
+				ResponseTimeMs: checks[i].ResponseTimeMs,
+				IsAvailable:    checks[i].IsAvailable,
+				CheckedAt:      checks[i].CheckedAt,
+			}
+		}
+
+		writeResponse(w, response)
+
+	}
+}
+
+
+================================================================================
+FILE: internal\modules\urls\postgres_repository.go
+================================================================================
+
+package urls
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var (
+	ErrNoRows = errors.New("no rows")
+)
+
+type PostgresRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
+	return &PostgresRepository{pool: pool}
+}
+
+func (r *PostgresRepository) CreateUrl(ctx context.Context, url string) (URL, error) {
+	var result URL
+
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO urls (url)
+		VALUES ($1) RETURNING id, created_at
+		`,
+		url).Scan(&result.ID, &result.CreatedAt)
+	if err != nil {
+		return URL{}, err
+	}
+	result.Address = url
+	return result, nil
+}
+
+func (r *PostgresRepository) GetAllUrls(ctx context.Context) ([]URL, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, url, created_at
+		FROM urls
+		ORDER BY id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	urls, err := pgx.CollectRows(rows, pgx.RowToStructByName[URL])
+	if err != nil {
+		return nil, err
+	}
+
+	return urls, nil
+}
+
+func (r *PostgresRepository) DeleteUrl(ctx context.Context, id int64) error {
+	res, err := r.pool.Exec(ctx, `
+		DELETE FROM urls
+		WHERE id = $1
+	`, id)
+
+	if err != nil {
+		return err
+	}
+
+	if res.RowsAffected() <= 0 {
+		return ErrNoRows
+	}
+
+	return nil
+}
+
+
+================================================================================
+FILE: internal\modules\urls\service.go
+================================================================================
+
+package urls
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+)
+
+var (
+	ErrIncorrectURL = errors.New("incorrect url address")
+)
+
+type URLRepository interface {
+	CreateUrl(context.Context, string) (URL, error)
+	GetAllUrls(context.Context) ([]URL, error)
+	DeleteUrl(context.Context, int64) error
+}
+
+type Service struct {
+	repository URLRepository
+}
+
+func NewService(r URLRepository) *Service {
+	return &Service{repository: r}
+}
+
+func (s *Service) CreateUrl(ctx context.Context, urlAddr string) (URL, error) {
+
+	if !strings.Contains(urlAddr, "://") {
+		urlAddr = "https://" + urlAddr
+	}
+	u, err := url.Parse(urlAddr)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return URL{}, ErrIncorrectURL
+	}
+	return s.repository.CreateUrl(ctx, u.String())
+}
+
+func (s *Service) GetAllUrls(ctx context.Context) ([]URL, error) {
+	return s.repository.GetAllUrls(ctx)
+}
+
+func (s *Service) DeleteUrl(ctx context.Context, id int64) error {
+	return s.repository.DeleteUrl(ctx, id)
+}
+
+
+================================================================================
+FILE: migrations\create_db_001.sql
+================================================================================
+
+CREATE TABLE urls (
+    id BIGSERIAL PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE health_checks (
+    id BIGSERIAL PRIMARY KEY,
+    url_id BIGINT NOT NULL REFERENCES urls(id) ON DELETE CASCADE,
+    status_code INT,
+    response_time_ms BIGINT,
+    is_available BOOLEAN NOT NULL,
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

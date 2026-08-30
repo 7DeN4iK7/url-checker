@@ -3,24 +3,34 @@ package urls
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
+
+	"github.com/7DeN4iK7/url-checker/internal/modules/healthcheck"
 )
 
 type URLService interface {
 	CreateUrl(context.Context, string) (URL, error)
 	GetAllUrls(context.Context) ([]URL, error)
 	DeleteUrl(context.Context, int64) error
-	GetChecks(context.Context, int64) ([]HealthCheck, error)
+}
+
+type CheckService interface {
+	GetChecks(context.Context, int64) ([]healthcheck.HealthCheck, error)
 }
 
 type Handler struct {
-	service URLService
+	checkService CheckService
+	urlService   URLService
 }
 
-func NewHandler(s URLService) *Handler {
-	return &Handler{service: s}
+func NewHandler(s URLService, c CheckService) *Handler {
+	return &Handler{
+		urlService:   s,
+		checkService: c,
+	}
 }
 
 func writeResponse(w http.ResponseWriter, data any) {
@@ -40,14 +50,20 @@ func (h *Handler) CreateUrl() http.HandlerFunc {
 			return
 		}
 
-		url, err := h.service.CreateUrl(r.Context(), req.URL)
+		url, err := h.urlService.CreateUrl(r.Context(), req.URL)
 		if err != nil {
-			//TODO errors
+			if errors.Is(err, ErrIncorrectURL) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if errors.Is(err, ErrAlreadyExists) {
+				http.Error(w, err.Error(), http.StatusConflict)
+			}
 			slog.Error("Error creating url", slog.Any("err", err))
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
-
+		w.WriteHeader(http.StatusCreated)
 		writeResponse(w, URLResponse{
 			ID:        url.ID,
 			URL:       url.Address,
@@ -58,9 +74,8 @@ func (h *Handler) CreateUrl() http.HandlerFunc {
 
 func (h *Handler) GetAllUrls() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		urls, err := h.service.GetAllUrls(r.Context())
+		urls, err := h.urlService.GetAllUrls(r.Context())
 		if err != nil {
-			//TODO errors
 			slog.Error("Error getting urls", slog.Any("err", err))
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
@@ -69,6 +84,7 @@ func (h *Handler) GetAllUrls() http.HandlerFunc {
 		responce := make([]URLResponse, len(urls))
 		for i := range responce {
 			responce[i] = URLResponse{
+				ID:        urls[i].ID,
 				URL:       urls[i].Address,
 				CreatedAt: urls[i].CreatedAt,
 			}
@@ -87,8 +103,12 @@ func (h *Handler) DeleteUrl() http.HandlerFunc {
 			return
 		}
 
-		if err := h.service.DeleteUrl(r.Context(), id); err != nil {
+		if err := h.urlService.DeleteUrl(r.Context(), id); err != nil {
 			//TODO errors
+			if errors.Is(err, ErrNoRows) {
+				http.Error(w, "Not found", http.StatusNotFound)
+				return
+			}
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -106,7 +126,7 @@ func (h *Handler) GetUrlChecks() http.HandlerFunc {
 			return
 		}
 
-		checks, err := h.service.GetChecks(r.Context(), id)
+		checks, err := h.checkService.GetChecks(r.Context(), id)
 		if err != nil {
 			//TODO errors
 			slog.Error("Error getting checks", slog.Any("err", err))
@@ -114,12 +134,13 @@ func (h *Handler) GetUrlChecks() http.HandlerFunc {
 			return
 		}
 
-		response := make([]HealthCheckResponce, len(checks))
+		response := make([]HealthCheckResponse, len(checks))
 		for i := range len(response) {
-			response[i] = HealthCheckResponce{
-				StatusCode:    checks[i].StatusCode,
-				ResposeTimeMs: checks[i].ResponseTimeMs,
-				CheckedAt:     checks[i].CheckedAt,
+			response[i] = HealthCheckResponse{
+				StatusCode:     checks[i].StatusCode,
+				ResponseTimeMs: checks[i].ResponseTimeMs,
+				IsAvailable:    checks[i].IsAvailable,
+				CheckedAt:      checks[i].CheckedAt,
 			}
 		}
 
