@@ -22,14 +22,14 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
-func (r *PostgresRepository) CreateUrl(ctx context.Context, url string) (URL, error) {
+func (r *PostgresRepository) CreateURL(ctx context.Context, address string) (URL, error) {
 	var result URL
 
 	err := r.pool.QueryRow(ctx, `
 		INSERT INTO urls (url)
 		VALUES ($1) RETURNING id, created_at
 		`,
-		url).Scan(&result.ID, &result.CreatedAt)
+		address).Scan(&result.ID, &result.CreatedAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) {
@@ -39,11 +39,11 @@ func (r *PostgresRepository) CreateUrl(ctx context.Context, url string) (URL, er
 		}
 		return URL{}, err
 	}
-	result.Address = url
+	result.Address = address
 	return result, nil
 }
 
-func (r *PostgresRepository) GetAllUrls(ctx context.Context) ([]URL, error) {
+func (r *PostgresRepository) GetAllURLs(ctx context.Context) ([]URL, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT id, url, created_at
 		FROM urls
@@ -62,11 +62,11 @@ func (r *PostgresRepository) GetAllUrls(ctx context.Context) ([]URL, error) {
 	return urls, nil
 }
 
-func (r *PostgresRepository) DeleteUrl(ctx context.Context, id int64) error {
+func (r *PostgresRepository) DeleteURL(ctx context.Context, URLID int64) error {
 	res, err := r.pool.Exec(ctx, `
 		DELETE FROM urls
 		WHERE id = $1
-	`, id)
+	`, URLID)
 
 	if err != nil {
 		return err

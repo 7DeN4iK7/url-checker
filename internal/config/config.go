@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -10,6 +11,7 @@ import (
 type Config struct {
 	PostgresCfg PostgresConfig
 	ServerCfg   ServerConfig
+	RedisCfg    RedisConfig
 }
 
 type PostgresConfig struct {
@@ -27,6 +29,13 @@ type ServerConfig struct {
 	WriteTimeout      time.Duration
 	ReadHeaderTimeout time.Duration
 	IdleTimeout       time.Duration
+}
+
+type RedisConfig struct {
+	Host     string
+	Port     string
+	Password string
+	DB       int
 }
 
 func New() (Config, error) {
@@ -59,6 +68,16 @@ func New() (Config, error) {
 	config.PostgresCfg.Password = os.Getenv("POSTGRES_PASSWORD")
 	config.PostgresCfg.Database = os.Getenv("POSTGRES_DB")
 	config.PostgresCfg.SSLMode = os.Getenv("POSTGRES_SSLMODE")
+
+	config.RedisCfg.Host = os.Getenv("REDIS_HOST")
+	config.RedisCfg.Port = os.Getenv("REDIS_PORT")
+	config.RedisCfg.Password = os.Getenv("REDIS_PASSWORD")
+
+	db, err := strconv.Atoi(os.Getenv("REDIS_DB"))
+	if err != nil {
+		return config, err
+	}
+	config.RedisCfg.DB = db
 
 	return config, nil
 }

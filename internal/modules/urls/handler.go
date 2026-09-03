@@ -12,13 +12,15 @@ import (
 )
 
 type URLService interface {
-	CreateUrl(context.Context, string) (URL, error)
-	GetAllUrls(context.Context) ([]URL, error)
-	DeleteUrl(context.Context, int64) error
+	CreateURL(ctx context.Context, URLAdress string) (URL, error)
+	GetAllURLs(ctx context.Context) ([]URL, error)
+	DeleteURL(ctx context.Context, URLID int64) error
 }
 
 type CheckService interface {
-	GetChecks(context.Context, int64) ([]healthcheck.HealthCheck, error)
+	GetChecks(ctx context.Context, URLID int64) ([]healthcheck.HealthCheck, error)
+	GetLastCheck(ctx context.Context, URLID int64) (healthcheck.HealthCheckResult, error)
+	DeleteLastCheck(ctx context.Context, URLID int64) error
 }
 
 type Handler struct {
@@ -33,15 +35,16 @@ func NewHandler(s URLService, c CheckService) *Handler {
 	}
 }
 
-func writeResponse(w http.ResponseWriter, data any) {
+func writeResponse(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		slog.Error("failed to encode response", slog.Any("err", err))
 	}
 }
 
-func (h *Handler) CreateUrl() http.HandlerFunc {
+func (h *Handler) CreateURL() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req CreateURLRequest
 
@@ -50,7 +53,7 @@ func (h *Handler) CreateUrl() http.HandlerFunc {
 			return
 		}
 
-		url, err := h.urlService.CreateUrl(r.Context(), req.URL)
+		url, err := h.urlService.CreateURL(r.Context(), req.URL)
 		if err != nil {
 			if errors.Is(err, ErrIncorrectURL) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -58,13 +61,13 @@ func (h *Handler) CreateUrl() http.HandlerFunc {
 			}
 			if errors.Is(err, ErrAlreadyExists) {
 				http.Error(w, err.Error(), http.StatusConflict)
+				return
 			}
 			slog.Error("Error creating url", slog.Any("err", err))
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
-		w.WriteHeader(http.StatusCreated)
-		writeResponse(w, URLResponse{
+		writeResponse(w, http.StatusCreated, URLResponse{
 			ID:        url.ID,
 			URL:       url.Address,
 			CreatedAt: url.CreatedAt,
@@ -72,9 +75,9 @@ func (h *Handler) CreateUrl() http.HandlerFunc {
 	}
 }
 
-func (h *Handler) GetAllUrls() http.HandlerFunc {
+func (h *Handler) GetAllURLs() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		urls, err := h.urlService.GetAllUrls(r.Context())
+		urls, err := h.urlService.GetAllURLs(r.Context())
 		if err != nil {
 			slog.Error("Error getting urls", slog.Any("err", err))
 			http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -90,11 +93,11 @@ func (h *Handler) GetAllUrls() http.HandlerFunc {
 			}
 		}
 
-		writeResponse(w, responce)
+		writeResponse(w, http.StatusOK, responce)
 	}
 }
 
-func (h *Handler) DeleteUrl() http.HandlerFunc {
+func (h *Handler) DeleteURL() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		idStr := r.PathValue("id")
 		id, err := strconv.ParseInt(idStr, 10, 64)
@@ -103,8 +106,7 @@ func (h *Handler) DeleteUrl() http.HandlerFunc {
 			return
 		}
 
-		if err := h.urlService.DeleteUrl(r.Context(), id); err != nil {
-			//TODO errors
+		if err := h.urlService.DeleteURL(r.Context(), id); err != nil {
 			if errors.Is(err, ErrNoRows) {
 				http.Error(w, "Not found", http.StatusNotFound)
 				return
@@ -113,11 +115,39 @@ func (h *Handler) DeleteUrl() http.HandlerFunc {
 			return
 		}
 
+		if err := h.checkService.DeleteLastCheck(r.Context(), id); err != nil {
+			slog.Warn("error deleting status from cache", slog.Any("err", err))
+		}
+
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func (h *Handler) GetUrlChecks() http.HandlerFunc {
+func (h *Handler) GetStatus() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		idStr := r.PathValue("id")
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			http.Error(w, "bad request: id", http.StatusBadRequest)
+			return
+		}
+
+		status, err := h.checkService.GetLastCheck(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, healthcheck.ErrNoHealthCheck) {
+				http.Error(w, "no health check yet", http.StatusNotFound)
+				return
+			}
+			slog.Error("get status error", slog.Any("err", err))
+			http.Error(w, "server internal error", http.StatusInternalServerError)
+			return
+		}
+
+		writeResponse(w, http.StatusOK, status)
+	}
+}
+
+func (h *Handler) GetURLChecks() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		idStr := r.PathValue("id")
 		id, err := strconv.ParseInt(idStr, 10, 64)
@@ -128,7 +158,10 @@ func (h *Handler) GetUrlChecks() http.HandlerFunc {
 
 		checks, err := h.checkService.GetChecks(r.Context(), id)
 		if err != nil {
-			//TODO errors
+			if errors.Is(err, healthcheck.ErrNotFound) {
+				http.Error(w, "url not found", http.StatusNotFound)
+				return
+			}
 			slog.Error("Error getting checks", slog.Any("err", err))
 			http.Error(w, "server internal error", http.StatusInternalServerError)
 			return
@@ -144,7 +177,7 @@ func (h *Handler) GetUrlChecks() http.HandlerFunc {
 			}
 		}
 
-		writeResponse(w, response)
+		writeResponse(w, http.StatusOK, response)
 
 	}
 }

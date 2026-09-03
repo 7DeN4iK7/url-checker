@@ -12,30 +12,37 @@ import (
 )
 
 type CheckService interface {
-	SaveHealthCheck(ctx context.Context, res healthcheck.HealthCheckResult, urlID int64) error
+	SaveHealthCheck(ctx context.Context, res healthcheck.HealthCheckResult, URLID int64) error
 }
 
-type UrlService interface {
-	GetAllUrls(context.Context) ([]urls.URL, error)
+type URLService interface {
+	GetAllURLs(context.Context) ([]urls.URL, error)
+}
+
+type URLCache interface {
+	SaveStatus(ctx context.Context, res healthcheck.HealthCheckResult, URLID int64) error
 }
 
 type Checker struct {
-	wg           *sync.WaitGroup
 	client       *http.Client
-	urlService   UrlService
+	urlService   URLService
 	checkService CheckService
+	ticker       *time.Ticker
+	wg           sync.WaitGroup
 }
 
-func NewChecker(c CheckService, u UrlService) *Checker {
+func NewChecker(c CheckService, us URLService, tickerTime time.Duration) *Checker {
 	return &Checker{
-		wg:           &sync.WaitGroup{},
 		client:       &http.Client{Timeout: 10 * time.Second},
 		checkService: c,
-		urlService:   u}
+		urlService:   us,
+		ticker:       time.NewTicker(tickerTime),
+		wg:           sync.WaitGroup{},
+	}
 }
 
 type CheckResult struct {
-	UrlID  int64
+	URLID  int64
 	Result healthcheck.HealthCheckResult
 }
 
@@ -49,41 +56,53 @@ func (c *Checker) Shutdown(ctx context.Context) {
 
 	select {
 	case <-done:
+		slog.Info("checker graceful shutdown")
 	case <-ctx.Done():
+		slog.Warn("checker timeout shutdown")
+	}
+}
 
+func (c *Checker) Check(ctx context.Context) {
+	urls, err := c.urlService.GetAllURLs(ctx)
+	if err != nil {
+		slog.Warn("error getting urls", slog.Any("err", err))
+		return
+	}
+
+	slog.Info("Checking urls:", slog.Any("count", len(urls)))
+
+	in := Writer(ctx, urls)
+	res := WorkerPool(ctx, in, c.checkURL, 5)
+
+	for result := range res {
+		if err := c.checkService.SaveHealthCheck(
+			ctx,
+			result.Result,
+			result.URLID,
+		); err != nil {
+			slog.Error(
+				"error saving health check",
+				slog.Any("err", err),
+			)
+		}
 	}
 }
 
 func (c *Checker) Start(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
-
+	c.wg.Add(1)
 	go func() {
-		defer ticker.Stop()
-	l:
+		defer c.wg.Done()
+		defer c.ticker.Stop()
+
+		c.Check(ctx)
+
 		for {
 			select {
-			case <-ticker.C:
-				urls, err := c.urlService.GetAllUrls(ctx)
-				if err != nil {
-					continue
-				}
-				slog.Info("Checking urls", slog.Any("count", len(urls)))
-				c.wg.Add(1)
-				go func() {
-					defer c.wg.Done()
-					in := Writer(ctx, urls)
-					res := WorkerPool(ctx, in, c.checkURL, 5)
-					for result := range res {
-						if err := c.checkService.SaveHealthCheck(ctx, result.Result, result.UrlID); err != nil {
-							slog.Error(
-								"Error saving health check",
-								slog.Any("err", err),
-							)
-						}
-					}
-				}()
+			case <-c.ticker.C:
+				c.Check(ctx)
+
 			case <-ctx.Done():
-				break l
+				return
 			}
 		}
 	}()
@@ -94,7 +113,7 @@ func (c *Checker) checkURL(
 	url urls.URL,
 ) CheckResult {
 	return CheckResult{
-		UrlID:  url.ID,
+		URLID:  url.ID,
 		Result: c.checkUrl(ctx, url.Address),
 	}
 }

@@ -7,8 +7,8 @@ CREATE TABLE urls (
 CREATE TABLE health_checks (
     id BIGSERIAL PRIMARY KEY,
     url_id BIGINT NOT NULL REFERENCES urls(id) ON DELETE CASCADE,
-    status_code INT,
-    response_time_ms BIGINT,
+    status_code INT NOT NULL,
+    response_time_ms BIGINT NOT NULL,
     is_available BOOLEAN NOT NULL,
     checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

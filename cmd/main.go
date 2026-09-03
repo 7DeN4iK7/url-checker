@@ -26,11 +26,18 @@ func main() {
 
 	pool, err := database.NewPostgresPool(cfg.PostgresCfg)
 	if err != nil {
-		slog.Error("Error creating repository")
+		slog.Error("error creating repository", slog.Any("err", err))
 		os.Exit(1)
 	}
 
 	defer pool.Close()
+
+	redisClient, err := database.NewRedisClient(cfg.RedisCfg)
+	if err != nil {
+		slog.Error("error creating cache", slog.Any("err", err))
+		os.Exit(1)
+	}
+	defer redisClient.Close()
 
 	ctx, cancel := signal.NotifyContext(
 		context.Background(),
@@ -39,19 +46,23 @@ func main() {
 	)
 	defer cancel()
 
-	urlService := urls.NewService(urls.NewPostgresRepository(pool))
-	checkService := healthcheck.NewService(healthcheck.NewPostgresRepository(pool))
+	healthCache := healthcheck.NewCache(redisClient)
+	urlCache := urls.NewCache(redisClient)
 
-	healthChecker := checker.NewChecker(checkService, urlService)
+	urlService := urls.NewService(urls.NewPostgresRepository(pool), urlCache)
+	checkService := healthcheck.NewService(healthcheck.NewPostgresRepository(pool), healthCache)
+
+	healthChecker := checker.NewChecker(checkService, urlService, time.Second*10)
 	healthChecker.Start(ctx)
 
 	handler := urls.NewHandler(urlService, checkService)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /urls", handler.CreateUrl())
-	mux.HandleFunc("GET /urls", handler.GetAllUrls())
-	mux.HandleFunc("DELETE /urls/{id}", handler.DeleteUrl())
-	mux.HandleFunc("GET /urls/{id}/checks", handler.GetUrlChecks())
+	mux.HandleFunc("POST /urls", handler.CreateURL())
+	mux.HandleFunc("GET /urls", handler.GetAllURLs())
+	mux.HandleFunc("DELETE /urls/{id}", handler.DeleteURL())
+	mux.HandleFunc("GET /urls/{id}/checks", handler.GetURLChecks())
+	mux.HandleFunc("GET /urls/{id}/status", handler.GetStatus())
 
 	server := http.Server{
 		Addr:              cfg.ServerCfg.Addr,
